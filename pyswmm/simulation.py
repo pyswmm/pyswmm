@@ -112,6 +112,8 @@ class Simulation:
             "after_close": None,
         }
         self._warn_context = True
+        # Continuity errors captured between swmm_end and swmm_close (SWMM returns 0 elsewhere).
+        self._mass_bal_err = None
         self._model = PySWMM(inputfile, reportfile, outputfile)
         self._model.swmm_open()
         self._is_open = True
@@ -199,6 +201,8 @@ class Simulation:
             if self._start_attempted:
                 try:
                     self._model.swmm_end()
+                    if was_started:
+                        self._mass_bal_err = tuple(self._model.swmm_getMassBalErr())
                 finally:
                     self._start_attempted = False
                     self._is_started = False
@@ -407,10 +411,21 @@ class Simulation:
                 SimulationContextWarning.message, SimulationContextWarning, stacklevel=2
             )
             self._warn_context = False
-        self._model.swmmExec()
-        # swmm exec brings the simulation to a close therefore we
-        # need to tell the sim state manager that we are free to
-        # open another a simulation.
+        # Run the same steps as swmm_run (open, start, step, end, report, close), keeping the
+        # continuity errors, which SWMM reports only between swmm_end and swmm_close.
+        if not self._is_open:  # execute() may be called again, as with swmm_run
+            self._model.swmm_open()
+            self._is_open = True
+            _sim_state_instance.sim_is_instantiated = self._is_open
+        self.start()
+        while self._model.swmm_step() > 0.0:
+            pass
+        self._model.swmm_end()
+        self._mass_bal_err = tuple(self._model.swmm_getMassBalErr())
+        self._start_attempted = self._is_started = False
+        self._model.swmm_report()
+        self._model.swmm_close()
+        # Tell the sim state manager that we are free to open another simulation.
         self._is_open = False
         _sim_state_instance.sim_is_instantiated = self._is_open
 
@@ -448,14 +463,11 @@ class Simulation:
         .. code-block:: python
 
             with Simulation('tests/data/model_weir_setting.inp') as sim:
-               sim.execute()
-               print(sim.runoff_error)
-
-        .. code-block::
-
-            >>> 0.01
+                for step in sim:
+                    pass
+            print(sim.runoff_error)  # read after the simulation has ended
         """
-        return self._model.swmm_getMassBalErr()[0]
+        return self._mass_balance_error(0)
 
     @property
     def flow_routing_error(self):
@@ -470,14 +482,11 @@ class Simulation:
         .. code-block:: python
 
             with Simulation('tests/data/model_weir_setting.inp') as sim:
-               sim.execute()
-               print(sim.flow_routing_error)
-
-        .. code-block::
-
-            >>> 0.01
+                for step in sim:
+                    pass
+            print(sim.flow_routing_error)  # read after the simulation has ended
         """
-        return self._model.swmm_getMassBalErr()[1]
+        return self._mass_balance_error(1)
 
     @property
     def quality_error(self):
@@ -492,14 +501,29 @@ class Simulation:
         .. code-block:: python
 
             with Simulation('tests/data/model_weir_setting.inp') as sim:
-               sim.execute()
-               print(sim.quality_error)
-
-        .. code-block::
-
-            >>> 0.01
+                for step in sim:
+                    pass
+            print(sim.quality_error)  # read after the simulation has ended
         """
-        return self._model.swmm_getMassBalErr()[2]
+        return self._mass_balance_error(2)
+
+    def _mass_balance_error(self, index):
+        """Continuity error kept from the end of the run.
+
+        SWMM's ``swmm_getMassBalErr`` returns values only between ``swmm_end`` and
+        ``swmm_close`` and 0.0 at any other time, so the values are captured there.
+        Before the run has ended there is no error to report: warn and return NaN
+        instead of a misleading 0.0.
+        """
+        if self._mass_bal_err is None:
+            warn(
+                "Mass balance errors are available only after the simulation has ended "
+                "(after the 'with' block or after execute()).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            return float("nan")
+        return self._mass_bal_err[index]
 
     @property
     def start_time(self):

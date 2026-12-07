@@ -7,7 +7,11 @@
 # -----------------------------------------------------------------------------
 
 # Standard library imports
+import math
+import re
 import sys
+
+import pytest
 
 # Local imports
 from pyswmm import Simulation
@@ -48,22 +52,38 @@ def test_swmm_stride():
     swmmobject.swmm_close()
 
 
-def test_runoff_error():
-    sim = Simulation(MODEL_WEIR_SETTING_PATH)
+def _report_continuity_errors(rpt_path):
+    """Runoff and flow-routing continuity errors (%) as written in the .rpt file."""
+    with open(rpt_path) as f:
+        text = f.read()
+    return [
+        float(x) for x in re.findall(r"Continuity Error \(%\) \.+\s+(-?[\d.]+)", text)
+    ][:2]
+
+
+def test_mass_balance_errors_match_report_after_with(tmp_path):
+    rpt, out = str(tmp_path / "model.rpt"), str(tmp_path / "model.out")
+    with Simulation(MODEL_WEIR_SETTING_PATH, rpt, out) as sim:
+        for _ in sim:
+            pass
+    runoff, routing = _report_continuity_errors(rpt)
+    assert runoff != 0.0  # this model has a non-zero runoff error (-0.116 %)
+    assert sim.runoff_error == pytest.approx(runoff, abs=0.001)
+    assert sim.flow_routing_error == pytest.approx(routing, abs=0.001)
+
+
+def test_mass_balance_errors_match_report_after_execute(tmp_path):
+    rpt, out = str(tmp_path / "model.rpt"), str(tmp_path / "model.out")
+    sim = Simulation(MODEL_WEIR_SETTING_PATH, rpt, out)
     sim.execute()
-    print(sim.runoff_error)
-    assert sim.runoff_error >= 0.0
+    runoff, routing = _report_continuity_errors(rpt)
+    assert sim.runoff_error == pytest.approx(runoff, abs=0.001)
+    assert sim.flow_routing_error == pytest.approx(routing, abs=0.001)
 
 
-def test_flow_routing_error():
-    sim = Simulation(MODEL_WEIR_SETTING_PATH)
-    sim.execute()
-    print(sim.flow_routing_error)
-    assert sim.flow_routing_error >= 0.0
-
-
-def test_quality_error():
-    sim = Simulation(MODEL_WEIR_SETTING_PATH)
-    sim.execute()
-    print(sim.quality_error)
-    assert sim.quality_error >= 0.0
+def test_mass_balance_errors_before_end_warn():
+    with Simulation(MODEL_WEIR_SETTING_PATH) as sim:
+        for _ in sim:
+            with pytest.warns(RuntimeWarning):
+                assert math.isnan(sim.runoff_error)
+            break
